@@ -44,6 +44,10 @@ export const env = {
   get lastfmKey() {
     return process.env.LASTFM_API_KEY || null
   },
+  /** Discogs username whose account follows everyone who joins. */
+  get welcomeFollower() {
+    return process.env.WELCOME_FOLLOWER?.trim() || null
+  },
   get cronSecret() {
     return process.env.CRON_SECRET ?? null
   },

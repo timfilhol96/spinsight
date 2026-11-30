@@ -63,7 +63,7 @@ export const Route = createFileRoute('/api/auth/discogs/callback')({
             .single()
           if (error) throw error
 
-          await linkFriends(user, existing ? undefined : pending.invitedBy)
+          await linkFriends(user, !existing, pending.invitedBy)
 
           await session.update({ userId: user.id, oauth: undefined })
           // New users land on their collection, which kicks off the first sync.
@@ -83,18 +83,36 @@ export const Route = createFileRoute('/api/auth/discogs/callback')({
 
 /**
  * People who followed this username before it was on Spinsight now follow
- * the account; someone joining from an invite link follows whoever sent it.
+ * the account. For a brand-new account, someone joining from an invite link
+ * follows whoever sent it, and the welcome follower (if set) follows them.
  * Never blocks signing in.
  */
 async function linkFriends(
   user: { id: string; discogs_username: string },
+  isNew: boolean,
   invitedBy: string | undefined,
 ) {
   try {
     const { claimPendingFollows, findUser } =
       await import('#/lib/friends.server')
     const { db } = await import('#/lib/supabase.server')
+    const { env } = await import('#/lib/env.server')
     await claimPendingFollows(user)
+    if (!isNew) return
+
+    const welcome = env.welcomeFollower
+    const greeter = welcome ? await findUser(welcome) : null
+    if (greeter && greeter.id !== user.id) {
+      const { error } = await db().from('follows').insert({
+        follower_id: greeter.id,
+        followee_username: user.discogs_username,
+        followee_id: user.id,
+      })
+      // 23505: they already followed this username before it joined.
+      if (error && error.code !== '23505')
+        console.warn('[auth] welcome follow failed', error.message)
+    }
+
     const inviter = invitedBy ? await findUser(invitedBy) : null
     if (inviter && inviter.id !== user.id) {
       // Brand-new account, so there's nothing to clash with.
