@@ -31,6 +31,7 @@ import { Route as UUsernameWantsRouteImport } from './routes/u.$username.wants'
 import { Route as UUsernameWrappedRouteImport } from './routes/u.$username.wrapped'
 import { Route as ApiAuthDiscogsCallbackRouteImport } from './routes/api/auth/discogs/callback'
 import { Route as ApiAuthDiscogsStartRouteImport } from './routes/api/auth/discogs/start'
+import { Route as ApiOgWrappedUsernameYearRouteImport } from './routes/api/og/wrapped.$username.$year'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -142,6 +143,12 @@ const ApiAuthDiscogsStartRoute = ApiAuthDiscogsStartRouteImport.update({
   path: '/api/auth/discogs/start',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiOgWrappedUsernameYearRoute =
+  ApiOgWrappedUsernameYearRouteImport.update({
+    id: '/api/og/wrapped/$username/$year',
+    path: '/api/og/wrapped/$username/$year',
+    getParentRoute: () => rootRouteImport,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -166,6 +173,7 @@ export interface FileRoutesByFullPath {
   '/u/$username/': typeof UUsernameIndexRoute
   '/api/auth/discogs/callback': typeof ApiAuthDiscogsCallbackRoute
   '/api/auth/discogs/start': typeof ApiAuthDiscogsStartRoute
+  '/api/og/wrapped/$username/$year': typeof ApiOgWrappedUsernameYearRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -188,6 +196,7 @@ export interface FileRoutesByTo {
   '/u/$username': typeof UUsernameIndexRoute
   '/api/auth/discogs/callback': typeof ApiAuthDiscogsCallbackRoute
   '/api/auth/discogs/start': typeof ApiAuthDiscogsStartRoute
+  '/api/og/wrapped/$username/$year': typeof ApiOgWrappedUsernameYearRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -213,6 +222,7 @@ export interface FileRoutesById {
   '/u/$username/': typeof UUsernameIndexRoute
   '/api/auth/discogs/callback': typeof ApiAuthDiscogsCallbackRoute
   '/api/auth/discogs/start': typeof ApiAuthDiscogsStartRoute
+  '/api/og/wrapped/$username/$year': typeof ApiOgWrappedUsernameYearRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -239,6 +249,7 @@ export interface FileRouteTypes {
     | '/u/$username/'
     | '/api/auth/discogs/callback'
     | '/api/auth/discogs/start'
+    | '/api/og/wrapped/$username/$year'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -261,6 +272,7 @@ export interface FileRouteTypes {
     | '/u/$username'
     | '/api/auth/discogs/callback'
     | '/api/auth/discogs/start'
+    | '/api/og/wrapped/$username/$year'
   id:
     | '__root__'
     | '/'
@@ -285,6 +297,7 @@ export interface FileRouteTypes {
     | '/u/$username/'
     | '/api/auth/discogs/callback'
     | '/api/auth/discogs/start'
+    | '/api/og/wrapped/$username/$year'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -302,6 +315,7 @@ export interface RootRouteChildren {
   ApiCronSyncRoute: typeof ApiCronSyncRoute
   ApiAuthDiscogsCallbackRoute: typeof ApiAuthDiscogsCallbackRoute
   ApiAuthDiscogsStartRoute: typeof ApiAuthDiscogsStartRoute
+  ApiOgWrappedUsernameYearRoute: typeof ApiOgWrappedUsernameYearRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -460,6 +474,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthDiscogsStartRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/og/wrapped/$username/$year': {
+      id: '/api/og/wrapped/$username/$year'
+      path: '/api/og/wrapped/$username/$year'
+      fullPath: '/api/og/wrapped/$username/$year'
+      preLoaderRoute: typeof ApiOgWrappedUsernameYearRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -514,6 +535,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiCronSyncRoute: ApiCronSyncRoute,
   ApiAuthDiscogsCallbackRoute: ApiAuthDiscogsCallbackRoute,
   ApiAuthDiscogsStartRoute: ApiAuthDiscogsStartRoute,
+  ApiOgWrappedUsernameYearRoute: ApiOgWrappedUsernameYearRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

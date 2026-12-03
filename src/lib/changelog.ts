@@ -14,6 +14,13 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: '2026-12-03',
+    title: 'Year in Vinyl link previews',
+    items: [
+      'A shared Year in Vinyl link now previews that year in chats and on social sites: your name, the year, how many records you added and a few of their covers, in the colours of your signature record. Before, it showed Spinsight’s landing page.',
+    ],
+  },
+  {
     date: '2026-11-27',
     title: 'Anonymous load times',
     items: [

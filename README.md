@@ -52,6 +52,11 @@ TanStack Query · Supabase (Postgres) · Vercel.
   stored in the `covers` Supabase Storage bucket (migration 014). The same
   works for disc photos. Links are only fetched over https from public
   addresses.
+- **Link previews** (`src/lib/share.ts`, `src/lib/og-wrapped.server.tsx`):
+  a shared Year in Vinyl link carries its own title, description and
+  picture. The picture (`/api/og/wrapped/$username/$year`) is drawn with
+  Satori (fonts bundled, text turned into shapes) and encoded by sharp; its
+  URL carries a hash of the year's stats, so previews refresh when they change.
 - **Installable app:** `public/manifest.webmanifest` + `public/sw.js`
   (caches build assets and covers, offline page; never caches data or auth).
   Icons are rendered from `public/logo.svg` with `npm run icons`.

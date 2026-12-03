@@ -6,6 +6,7 @@ import { ChartCard, ColumnChart, StatTile } from '#/components/charts'
 import { RecordSheet } from '#/components/record-sheet'
 import { VinylDisc } from '#/components/vinyl-disc'
 import { Button } from '#/components/ui/button'
+import { profileQuery } from '#/lib/queries'
 import { formatDuration } from '#/lib/records'
 import type { CollectionRecord } from '#/lib/records'
 import {
@@ -14,6 +15,12 @@ import {
   yearInVinyl,
   yearsWithAdditions,
 } from '#/lib/stats'
+import {
+  wrappedMeta,
+  wrappedShare,
+  wrappedTitle,
+  wrappedYear,
+} from '#/lib/share'
 import { useRecordTheme } from '#/lib/theme'
 import { useProfile } from '#/lib/use-profile'
 import { cn } from '#/lib/utils'
@@ -28,9 +35,28 @@ export const Route = createFileRoute('/u/$username/wrapped')({
         ? Number(s.year)
         : undefined,
   }),
-  head: ({ params }) => ({
-    meta: [{ title: `Year in Vinyl · ${params.username} · Spinsight` }],
-  }),
+  loaderDeps: ({ search }) => ({ year: search.year }),
+  // Only what the link preview needs; the page itself reads the full profile.
+  loader: async ({ context, params, deps }) => {
+    const profile = await context.queryClient.ensureQueryData(
+      profileQuery(params.username),
+    )
+    const year = profile && wrappedYear(profile, deps.year)
+    return { share: profile && year ? wrappedShare(profile, year) : null }
+  },
+  head: ({ params, loaderData }) => {
+    const share = loaderData?.share
+    return {
+      meta: [
+        {
+          title: share
+            ? `${wrappedTitle(share)} · Spinsight`
+            : `Year in Vinyl · ${params.username} · Spinsight`,
+        },
+        ...(share ? wrappedMeta(share) : []),
+      ],
+    }
+  },
   component: WrappedPage,
 })
 
