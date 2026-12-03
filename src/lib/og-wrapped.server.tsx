@@ -312,7 +312,7 @@ function Card({
   ]
   if (share.colored)
     stats.push(['Coloured', share.colored.toLocaleString('en')])
-  if (share.topGenre) stats.push(['Top genre', clip(share.topGenre, 22)])
+  if (share.topStyle) stats.push(['Top style', clip(share.topStyle, 22)])
   if (share.topArtist) stats.push(['Most bought', clip(share.topArtist, 22)])
   if (share.peakMonth) stats.push(['Busiest month', share.peakMonth])
   const music = formatDuration(share.totalSec)

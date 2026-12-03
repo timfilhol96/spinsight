@@ -13,7 +13,7 @@ export type WrappedShare = {
   year: number
   count: number
   colored: number
-  topGenre: string | null
+  topStyle: string | null
   topArtist: string | null
   peakMonth: string | null
   totalSec: number
@@ -58,7 +58,7 @@ export function wrappedShare(
     year,
     count: w.count,
     colored: w.colored,
-    topGenre: w.topGenre?.name ?? null,
+    topStyle: w.topStyle?.name ?? null,
     topArtist: w.topArtist && w.topArtist.count > 1 ? w.topArtist.name : null,
     peakMonth: w.peakMonth,
     totalSec: w.totalSec,
@@ -82,7 +82,7 @@ export function wrappedDescription(s: WrappedShare): string {
     `${plural(s.count, 'record')} added in ${s.year}` +
       (s.colored ? `, ${s.colored} on coloured vinyl.` : '.'),
   ]
-  if (s.topGenre) parts.push(`Top genre: ${s.topGenre}.`)
+  if (s.topStyle) parts.push(`Top style: ${s.topStyle}.`)
   if (s.topArtist) parts.push(`Most bought: ${s.topArtist}.`)
   return parts.join(' ')
 }
@@ -93,7 +93,7 @@ function version(s: WrappedShare): string {
     s.name,
     s.count,
     s.colored,
-    s.topGenre,
+    s.topStyle,
     s.topArtist,
     s.peakMonth,
     s.totalSec,
