@@ -13,6 +13,7 @@ import logo from '../../public/logo.svg?raw'
 import { formatDuration } from '#/lib/records'
 import type { WrappedShare } from '#/lib/share'
 import { luminance } from '#/lib/vinyl-color'
+import type { VinylPattern } from '#/lib/vinyl-color'
 
 export const OG_WIDTH = 1200
 export const OG_HEIGHT = 630
@@ -103,6 +104,102 @@ function Stat({ label, value }: { label: string; value: string }) {
   )
 }
 
+/** Small, repeatable randomness: the same record always draws the same disc. */
+function seeded(key: string) {
+  let h = 2166136261
+  for (let i = 0; i < key.length; i++)
+    h = Math.imul(h ^ key.charCodeAt(i), 16777619)
+  return () => {
+    h = Math.imul(h ^ (h >>> 15), 2246822507)
+    h = Math.imul(h ^ (h >>> 13), 3266489909)
+    return ((h ^= h >>> 16) >>> 0) / 4294967296
+  }
+}
+
+/** The pressing's secondary colours, drawn the way its pattern lays them. */
+function DiscAccents({
+  pattern,
+  accents,
+  size,
+}: {
+  pattern: VinylPattern
+  accents: string[]
+  size: number
+}) {
+  const fill = {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    width: size,
+    height: size,
+  } as const
+  if (pattern === 'split' || pattern === 'stripe')
+    return (
+      <div
+        style={{
+          ...fill,
+          backgroundImage: `linear-gradient(${pattern === 'split' ? 90 : 0}deg, transparent 50%, ${accents[0]} 50%)`,
+        }}
+      />
+    )
+  if (pattern === 'color-in-color') {
+    const inner = size * 0.62
+    return (
+      <div
+        style={{
+          position: 'absolute',
+          top: (size - inner) / 2,
+          left: (size - inner) / 2,
+          width: inner,
+          height: inner,
+          borderRadius: inner,
+          backgroundColor: accents[0],
+        }}
+      />
+    )
+  }
+  const rand = seeded(accents.join())
+  if (pattern === 'splatter') {
+    // Streaks flung outwards from the centre, like the page's splatter.
+    return (
+      <div style={{ ...fill, display: 'flex' }}>
+        {Array.from({ length: 70 }, (_, i) => {
+          const angle = rand() * Math.PI * 2
+          const r = size * (0.22 + rand() * 0.27)
+          const len = size * (0.02 + rand() * 0.07)
+          const w = Math.max(3, len * (0.18 + rand() * 0.2))
+          return (
+            <div
+              key={i}
+              style={{
+                position: 'absolute',
+                left: size / 2 + Math.cos(angle) * r - len / 2,
+                top: size / 2 + Math.sin(angle) * r - w / 2,
+                width: len,
+                height: w,
+                borderRadius: len,
+                backgroundColor: accents[i % accents.length],
+                opacity: 0.9,
+                transform: `rotate(${(angle * 180) / Math.PI}deg)`,
+              }}
+            />
+          )
+        })}
+      </div>
+    )
+  }
+  // Marbled, swirl, galaxy, smoke…: soft clouds of the other colours.
+  const blobs = Array.from(
+    { length: Math.min(6, accents.length * 2) },
+    (_, i) => {
+      const x = Math.round(15 + rand() * 70)
+      const y = Math.round(15 + rand() * 70)
+      return `radial-gradient(circle at ${x}% ${y}%, ${accents[i % accents.length]}cc 0%, ${accents[i % accents.length]}00 ${Math.round(28 + rand() * 14)}%)`
+    },
+  )
+  return <div style={{ ...fill, backgroundImage: blobs.join(', ') }} />
+}
+
 function Disc({
   share,
   label,
@@ -112,16 +209,14 @@ function Disc({
   label: string | null
   size: number
 }) {
-  const colors = share.disc.look?.colors.length
-    ? share.disc.look.colors
-    : ['#141010']
+  const look = share.disc.look
+  // The pressing's main colour is the disc; the others are its accents
+  // (specks, a split, swirls), as on the page.
+  const colors = look?.colors.length ? look.colors : ['#141010']
   const base = colors[0]
+  const accents = colors.slice(1)
   const light = luminance(base) > 0.45
   const groove = light ? 'rgba(0,0,0,0.10)' : 'rgba(255,255,255,0.08)'
-  const fill =
-    colors.length > 1
-      ? `linear-gradient(135deg, ${colors.slice(0, 3).join(', ')})`
-      : base
   const labelSize = size * 0.36
   return (
     <div
@@ -133,11 +228,16 @@ function Disc({
         width: size,
         height: size,
         borderRadius: size,
+        overflow: 'hidden',
         backgroundColor: base,
-        backgroundImage: colors.length > 1 ? fill : undefined,
+        // A rim and a shadow, so a disc the colour of the card still stands out.
+        border: `3px solid ${light ? 'rgba(0,0,0,0.18)' : 'rgba(255,255,255,0.28)'}`,
         boxShadow: '0 30px 60px rgba(0,0,0,0.35)',
       }}
     >
+      {look && accents.length > 0 && (
+        <DiscAccents pattern={look.pattern} accents={accents} size={size} />
+      )}
       {[0.94, 0.86, 0.78, 0.7, 0.62, 0.54, 0.46].map((f) => (
         <div
           key={f}
@@ -152,6 +252,16 @@ function Disc({
           }}
         />
       ))}
+      <div
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          width: size,
+          height: size,
+          backgroundImage: `linear-gradient(135deg, rgba(255,255,255,0) 25%, rgba(255,255,255,${look?.translucent ? 0.3 : 0.18}) 42%, rgba(255,255,255,0) 52%, rgba(255,255,255,0) 75%, rgba(255,255,255,0.1) 85%, rgba(255,255,255,0) 95%)`,
+        }}
+      />
       <div
         style={{
           position: 'relative',
