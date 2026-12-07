@@ -62,6 +62,7 @@ create table if not exists public.releases (
   album_artwork_thumb text,
   is_special_edition boolean not null default false,
   details_version int not null default 0, -- see DETAILS_VERSION in sync.server.ts
+  lengths_checked_at timestamptz,         -- streaming track lengths last looked up (Discogs had none)
   enriched_at timestamptz,
   updated_at timestamptz not null default now()
 );
@@ -154,6 +155,7 @@ create table if not exists public.want_items (
   primary key (user_id, release_id)
 );
 create index if not exists want_items_master_idx on public.want_items (master_id);
+create index if not exists want_items_release_idx on public.want_items (release_id);
 
 -- MusicBrainz / Wikidata lookups per record (IDs, exact Wikipedia titles,
 -- awards, certifications, rating), shared by every pressing of a master. Stale after 14 days.
@@ -175,6 +177,14 @@ create table if not exists public.liner_notes_cache (
   release_id bigint primary key,   -- Discogs release
   notes jsonb not null,
   fetched_at timestamptz not null default now()
+);
+
+-- How long to leave a rate-limited API alone, shared by every server
+-- instance: 'spotify' after a 429 (see migration 018).
+create table if not exists public.service_pauses (
+  service text primary key,
+  paused_until timestamptz not null,
+  updated_at timestamptz not null default now()
 );
 
 create table if not exists public.sync_runs (
@@ -203,6 +213,7 @@ alter table public.play_reactions enable row level security;
 alter table public.want_items enable row level security;
 alter table public.record_facts_cache enable row level security;
 alter table public.liner_notes_cache enable row level security;
+alter table public.service_pauses enable row level security;
 
 -- Covers and disc photos added from a link (see migration 014).
 insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)

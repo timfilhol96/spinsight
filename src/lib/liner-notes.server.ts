@@ -1,8 +1,11 @@
 import {
   findArtwork,
+  LOOKUP_RETRY_DAYS,
   matchKey,
   missingTrackLengths,
+  storedTrackLengths,
 } from '#/lib/artwork.server'
+import type { StoredTrack } from '#/lib/artwork.server'
 import { cleanArtistName, discogsGet } from '#/lib/discogs.server'
 import type {
   DiscogsArtistRef,
@@ -339,7 +342,7 @@ async function buildLinerNotes(
     // Only needed when Discogs is missing track times.
     tracks.every((t) => trackSeconds(t.duration) > 0)
       ? null
-      : streamingLengths(artistName, release.title, tracks),
+      : streamingLengths(releaseId, artistName, release.title, tracks),
     factsP,
     artist ? lastfmAlbum(artistName, release.title) : null,
     artist ? lastfmArtist(artistName) : null,
@@ -468,8 +471,15 @@ export function tracksInclude(range: string, position: string): boolean {
     })
 }
 
-/** Lengths for the tracks Discogs has no time for, matched by song title. */
+/**
+ * Lengths for the tracks Discogs has no time for, matched by song title.
+ * The sync looks these up for records in a collection and stores them on
+ * the release, so those are used when it has (liner notes are rebuilt daily,
+ * and searching each time would spend Spotify's quota); a search is only
+ * made for a release the sync hasn't looked up lately.
+ */
 async function streamingLengths(
+  releaseId: number,
   artist: string,
   title: string,
   vinylTracks: Array<{
@@ -480,6 +490,25 @@ async function streamingLengths(
   }>,
 ): Promise<LinerNotes['streaming']> {
   if (!artist) return null
+  try {
+    // Every column, so this reads nothing new before migration 018.
+    const { data: rel } = await db()
+      .from('releases')
+      .select('*')
+      .eq('id', releaseId)
+      .maybeSingle()
+    const stored = storedTrackLengths(
+      (rel?.tracklist as StoredTrack[] | null) ?? null,
+      vinylTracks,
+    )
+    const checkedAt = rel?.lengths_checked_at as string | null | undefined
+    const recent =
+      !!checkedAt &&
+      Date.now() - Date.parse(checkedAt) < LOOKUP_RETRY_DAYS * 86_400_000
+    if (stored || recent) return stored
+  } catch {
+    // Can't read the release: search below.
+  }
   try {
     const found = await findArtwork(artist, title).catch(() => null)
     return await missingTrackLengths(

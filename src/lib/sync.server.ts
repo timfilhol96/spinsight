@@ -14,15 +14,27 @@ import type {
 import {
   albumDurationSec,
   findArtwork,
-  missingTrackLengths,
+  findMissingTrackLengths,
+  LOOKUP_RETRY_DAYS,
+  matchKey,
+  storedTrackLengths,
 } from '#/lib/artwork.server'
-import type { Artwork } from '#/lib/artwork.server'
+import type {
+  Artwork,
+  ArtworkResult,
+  StoredTrack,
+  TrackLengths,
+} from '#/lib/artwork.server'
 import { findBonusTracks } from '#/lib/bonus-tracks.server'
 import { editionTokens } from '#/lib/editions'
 import { env } from '#/lib/env.server'
-import { findSpotifyArtist } from '#/lib/spotify.server'
+import { findSpotifyArtist, SpotifyPausedError } from '#/lib/spotify.server'
 import type { SpotifyArtist } from '#/lib/spotify.server'
-import { DETAILS_VERSION, detailsOutdated } from '#/lib/records'
+import {
+  ARTWORK_VERSION,
+  DETAILS_VERSION,
+  detailsOutdated,
+} from '#/lib/records'
 import { db, selectAll } from '#/lib/supabase.server'
 import type { UserRow } from '#/lib/supabase.server'
 import { parseVinylLook } from '#/lib/vinyl-color'
@@ -369,9 +381,109 @@ type EnrichRow = {
   formats: DiscogsFormat[]
   enriched_at: string | null
   details_version: number
-  tracklist: Array<{ duration?: string; title?: string; bonus?: true }> | null
+  tracklist: StoredTrack[] | null
   is_special_edition: boolean | null
+  artwork_url: string | null
+  artwork_checked_at: string | null
   album_artwork_url: string | null
+  duration_sec: number | null
+  duration_source: string | null
+  /** Absent before migration 018. */
+  lengths_checked_at?: string | null
+}
+
+/** Which service a stored cover URL is from. */
+export function artworkSourceOf(url: string): Artwork['source'] | null {
+  const host = /^https:\/\/([^/]+)/.exec(url)?.[1] ?? ''
+  if (host === 'coverartarchive.org') return 'caa'
+  if (host.endsWith('mzstatic.com')) return 'itunes'
+  if (host.endsWith('scdn.co')) return 'spotify'
+  return null
+}
+
+/**
+ * Whether a release's cover should be looked up (again): never looked up,
+ * looked up before the last change to how covers are found, or nothing
+ * found and the last try is over LOOKUP_RETRY_DAYS old. A cover once found
+ * is kept through the monthly refresh. Pure, for checking by hand.
+ */
+export function artworkDue(
+  rel: Pick<
+    EnrichRow,
+    | 'artwork_checked_at'
+    | 'details_version'
+    | 'artwork_url'
+    | 'album_artwork_url'
+  >,
+  isEdition: boolean,
+  retryBefore: string,
+): boolean {
+  if (!rel.artwork_checked_at || rel.details_version < ARTWORK_VERSION)
+    return true
+  // An edition wants its own edition's cover; the rest, the album's.
+  const have = isEdition ? rel.artwork_url : rel.album_artwork_url
+  return !have && rel.artwork_checked_at < retryBefore
+}
+
+/**
+ * The regular album's cover from another pressing of the same album (same
+ * Discogs master, same title), so a popular album is looked up once rather
+ * than once per pressing. Its id is unknown (''), so it can't be used for
+ * a tracklist.
+ */
+async function siblingAlbumCover(
+  masterId: number | null,
+  releaseId: number,
+  title: string,
+): Promise<Artwork | null> {
+  if (!masterId) return null
+  const { data } = await db()
+    .from('releases')
+    .select('title, album_artwork_url, album_artwork_thumb')
+    .eq('master_id', masterId)
+    .neq('id', releaseId)
+    .not('album_artwork_url', 'is', null)
+    .not('artwork_checked_at', 'is', null)
+    .gte('details_version', ARTWORK_VERSION)
+    .limit(20)
+  const key = matchKey(title)
+  const hit = (data ?? []).find((r) => matchKey(r.title as string) === key)
+  const url = hit?.album_artwork_url as string | undefined
+  const source = url ? artworkSourceOf(url) : null
+  if (!hit || !url || !source) return null
+  return {
+    url,
+    thumb: (hit.album_artwork_thumb as string | null) ?? url,
+    source,
+    id: '',
+    name: title,
+  }
+}
+
+/**
+ * Covers for a release: the album's from another pressing when there is
+ * one, and a search only for what that leaves (an edition's own cover, or
+ * everything when no pressing has been looked up yet).
+ */
+async function lookUpArtwork(r: {
+  artist: string
+  title: string
+  editionText: string
+  isEdition: boolean
+  masterId: number | null
+  releaseId: number
+}): Promise<ArtworkResult> {
+  if (!r.artist) return { album: null, edition: null, complete: true }
+  const known = await siblingAlbumCover(r.masterId, r.releaseId, r.title)
+  if (known && !r.isEdition)
+    return { album: known, edition: null, complete: true }
+  return findArtwork(
+    r.artist,
+    r.title,
+    r.editionText,
+    { masterId: r.masterId, releaseId: r.releaseId },
+    known,
+  )
 }
 
 /** An LP or album, not a single or EP (whose B-sides aren't extras). */
@@ -399,13 +511,16 @@ export async function enrichBatch(
   const staleBefore = new Date(
     Date.now() - REENRICH_AFTER_DAYS * 86_400_000,
   ).toISOString()
+  const retryBefore = new Date(
+    Date.now() - LOOKUP_RETRY_DAYS * 86_400_000,
+  ).toISOString()
 
   const { data: rows, error } = await selectAll((from, to) =>
     supabase
       .from('collection_items')
-      .select(
-        'release:releases!inner(id, master_id, title, year, artists, formats, enriched_at, details_version, tracklist, is_special_edition, album_artwork_url)',
-      )
+      // Every column, so this works before and after migration 018 adds
+      // lengths_checked_at (and the update only writes it once it exists).
+      .select('release:releases!inner(*)')
       .eq('user_id', user.id)
       .order('instance_id')
       .range(from, to),
@@ -413,18 +528,19 @@ export async function enrichBatch(
   if (error) throw error
 
   const todo = new Map<number, EnrichRow>()
+  // Releases due because enrichment improved, not just because they're a
+  // month old: these look their track lengths up again.
+  const outdated = new Set<number>()
   for (const r of rows ?? []) {
     const rel = r.release as unknown as EnrichRow
-    if (
-      !rel.enriched_at ||
-      rel.enriched_at < staleBefore ||
-      detailsOutdated(
-        rel.details_version,
-        rel.tracklist,
-        rel.is_special_edition,
-        rel.album_artwork_url,
-      )
+    const isOutdated = detailsOutdated(
+      rel.details_version,
+      rel.tracklist,
+      rel.is_special_edition,
+      rel.album_artwork_url,
     )
+    if (isOutdated) outdated.add(rel.id)
+    if (!rel.enriched_at || rel.enriched_at < staleBefore || isOutdated)
       todo.set(rel.id, rel)
   }
 
@@ -486,7 +602,7 @@ export async function enrichBatch(
       ? { sec: discogsDuration, source: 'discogs' }
       : null
     // Lengths for the tracks Discogs has no time for, by position.
-    let streamed: Awaited<ReturnType<typeof missingTrackLengths>> = null
+    let streamed: TrackLengths | null = null
 
     // Search under the artist's real name, not a Discogs alias ("Jfff Mills").
     const searchArtist = cleanArtistName(rel.artists[0]?.name ?? '')
@@ -515,38 +631,92 @@ export async function enrichBatch(
           master: master.tracklist,
         })
     }
+    // Covers: looked up when due, and kept through the monthly refresh.
     let artwork: Record<string, unknown> = {}
-    try {
-      const found = searchArtist
-        ? await findArtwork(searchArtist, rel.title, editionText, {
-            masterId: rel.master_id,
-            releaseId: rel.id,
-          })
-        : { album: null, edition: null }
-      // A special edition only takes a streaming cover of the same edition;
-      // otherwise the release's own Discogs image is used (artwork_url null).
-      const chosen = isEdition ? found.edition : found.album
-      artwork = {
-        artwork_url: chosen?.url ?? null,
-        artwork_thumb: chosen?.thumb ?? null,
-        artwork_source: chosen?.source ?? null,
-        album_artwork_url: found.album?.url ?? null,
-        album_artwork_thumb: found.album?.thumb ?? null,
-        artwork_checked_at: new Date().toISOString(),
+    let found: ArtworkResult | null = null
+    if (artworkDue(rel, isEdition, retryBefore))
+      try {
+        found = await lookUpArtwork({
+          artist: searchArtist,
+          title: rel.title,
+          editionText,
+          isEdition,
+          masterId: rel.master_id,
+          releaseId: rel.id,
+        })
+        // A special edition only takes a streaming cover of the same edition;
+        // otherwise the release's own Discogs image is used (artwork_url null).
+        const chosen = isEdition ? found.edition : found.album
+        artwork = found.complete
+          ? {
+              artwork_url: chosen?.url ?? null,
+              artwork_thumb: chosen?.thumb ?? null,
+              artwork_source: chosen?.source ?? null,
+              album_artwork_url: found.album?.url ?? null,
+              album_artwork_thumb: found.album?.thumb ?? null,
+              artwork_checked_at: new Date().toISOString(),
+            }
+          : {
+              // A source that was needed failed (Spotify rate limited): keep
+              // what was found, and leave the rest to be looked up next time.
+              ...(chosen
+                ? {
+                    artwork_url: chosen.url,
+                    artwork_thumb: chosen.thumb,
+                    artwork_source: chosen.source,
+                  }
+                : { artwork_checked_at: null }),
+              ...(found.album
+                ? {
+                    album_artwork_url: found.album.url,
+                    album_artwork_thumb: found.album.thumb,
+                  }
+                : {}),
+            }
+      } catch {
+        // Sources down: leave the cover as it is and try again next run.
       }
-      // A Cover Art Archive cover has no tracklist, so when Discogs' times
-      // fall short the streaming album is looked up for lengths only.
-      let tracksAlbum: Artwork | null = found.album
-      if (!duration && searchArtist && found.album?.source === 'caa')
-        tracksAlbum = await findArtwork(searchArtist, rel.title).then(
-          (r) => r.album,
-          () => null,
-        )
-      // Tracks without a Discogs time take their streaming length, matched
-      // by song title (then searched song by song), so every track on the
-      // card has one.
-      if (!duration && searchArtist) {
-        streamed = await missingTrackLengths(
+
+    // Tracks without a Discogs time take their streaming length, matched by
+    // song title, so every track on the card has one. Looked up when due,
+    // like covers; otherwise the lengths found last time are kept.
+    let lengthsChecked = false
+    const lengthsDue =
+      !rel.lengths_checked_at ||
+      rel.lengths_checked_at < retryBefore ||
+      outdated.has(rel.id)
+    if (!duration && searchArtist && !lengthsDue) {
+      streamed = storedTrackLengths(rel.tracklist, tracks)
+      const secs = tracks.map(
+        (t) =>
+          parseDuration(t.duration) ||
+          streamed?.lengths.find((l) => l.position === t.position)?.sec ||
+          0,
+      )
+      if (streamed && secs.every((n) => n > 0))
+        duration = {
+          sec: secs.reduce((a, b) => a + b, 0),
+          source: streamed.source,
+        }
+      else if (
+        rel.duration_sec &&
+        (rel.duration_source === 'spotify' || rel.duration_source === 'itunes')
+      )
+        duration = { sec: rel.duration_sec, source: rel.duration_source }
+    } else if (!duration && searchArtist) {
+      let complete = true
+      try {
+        // The streaming album, for its tracklist: a Cover Art Archive cover
+        // or one taken from another pressing has none, and a cover kept from
+        // last time wasn't looked up, so search the streaming services.
+        let tracksAlbum: Artwork | null =
+          found?.album?.id && found.album.source !== 'caa' ? found.album : null
+        if (!tracksAlbum) {
+          const r = await findArtwork(searchArtist, rel.title)
+          tracksAlbum = r.album
+          complete &&= r.complete
+        }
+        const lookup = await findMissingTrackLengths(
           searchArtist,
           tracksAlbum,
           tracks.map((t) => ({
@@ -556,6 +726,8 @@ export async function enrichBatch(
               : undefined,
           })),
         )
+        streamed = lookup.found
+        complete &&= lookup.complete
         const byPosition = new Map(
           streamed?.lengths.map((l) => [l.position, l.sec]),
         )
@@ -567,18 +739,20 @@ export async function enrichBatch(
             sec: secs.reduce((a, b) => a + b, 0),
             source: streamed.source,
           }
+        // Some tracks still unknown: the digital album's length, counting
+        // only as many tracks as the vinyl has.
+        if (!duration && tracksAlbum) {
+          const sec = await albumDurationSec(
+            tracksAlbum,
+            tracks.length || undefined,
+          )
+          if (sec) duration = { sec, source: tracksAlbum.source }
+        }
+      } catch {
+        // Sources down or Spotify rate limited: look again next run.
+        complete = false
       }
-      // Some tracks still unknown: the digital album's length, counting only
-      // as many tracks as the vinyl has.
-      if (!duration && tracksAlbum) {
-        const sec = await albumDurationSec(
-          tracksAlbum,
-          tracks.length || undefined,
-        )
-        if (sec) duration = { sec, source: tracksAlbum.source }
-      }
-    } catch {
-      // Sources down: leave artwork_checked_at alone and try again next run.
+      lengthsChecked = complete
     }
 
     const { error: upErr } = await supabase
@@ -593,14 +767,17 @@ export async function enrichBatch(
         price_currency: 'USD',
         num_for_sale: full.num_for_sale ?? null,
         tracklist: tracks.map((t, i) => {
-          const sec =
+          const streamedLength =
             !parseDuration(t.duration) &&
-            streamed?.lengths.find((l) => l.position === t.position)?.sec
+            streamed?.lengths.find((l) => l.position === t.position)
           return {
             position: t.position,
             title: t.title,
-            ...(sec
-              ? { duration: formatTrackTime(sec), source: streamed!.source }
+            ...(streamedLength
+              ? {
+                  duration: formatTrackTime(streamedLength.sec),
+                  source: streamedLength.source,
+                }
               : { duration: t.duration }),
             ...(bonus.has(i) ? { bonus: true } : {}),
           }
@@ -611,6 +788,10 @@ export async function enrichBatch(
         original_year: masterYear || rel.year || null,
         is_special_edition: isEdition,
         ...artwork,
+        // Only once migration 018 has added the column.
+        ...(lengthsChecked && 'lengths_checked_at' in rel
+          ? { lengths_checked_at: new Date().toISOString() }
+          : {}),
         details_version: DETAILS_VERSION,
         enriched_at: new Date().toISOString(),
       })
@@ -629,10 +810,50 @@ export async function enrichBatch(
   }
 }
 
+type SharedArtwork = {
+  artwork_url: string | null
+  artwork_thumb: string | null
+  artwork_checked_at: string
+}
+
+/**
+ * A finished artwork lookup for this release made for someone else: its
+ * record in a collection, or another user's want. A miss counts only while
+ * it's recent; an older one is worth searching again.
+ */
+async function sharedWantArtwork(
+  releaseId: number,
+  userId: string,
+  retryBefore: string,
+): Promise<SharedArtwork | null> {
+  const usable = (r: SharedArtwork | null | undefined) =>
+    r && (r.artwork_url || r.artwork_checked_at >= retryBefore) ? r : null
+  const { data: rel } = await db()
+    .from('releases')
+    .select('artwork_url, artwork_thumb, artwork_checked_at')
+    .eq('id', releaseId)
+    .not('artwork_checked_at', 'is', null)
+    .gte('details_version', ARTWORK_VERSION)
+    .maybeSingle()
+  const fromRelease = usable(rel)
+  if (fromRelease) return fromRelease
+  const { data: wants } = await db()
+    .from('want_items')
+    .select('artwork_url, artwork_thumb, artwork_checked_at')
+    .eq('release_id', releaseId)
+    .neq('user_id', userId)
+    .not('artwork_checked_at', 'is', null)
+    .order('artwork_checked_at', { ascending: false })
+    .limit(1)
+  return usable(wants?.[0])
+}
+
 /**
  * Clean album artwork for the wantlist, found the way collection records get
- * theirs. Looked up once per want (again after a month if nothing was found),
- * until `deadline`. Quietly does nothing before migration 013.
+ * theirs. Looked up once per want (again after LOOKUP_RETRY_DAYS if nothing
+ * was found), until `deadline`. A lookup already made for the same release,
+ * in someone's collection or wantlist, is reused rather than repeated.
+ * Quietly does nothing before migration 013.
  */
 async function enrichWantArtwork(
   user: UserRow,
@@ -640,7 +861,7 @@ async function enrichWantArtwork(
 ): Promise<EnrichResult> {
   const supabase = db()
   const retryBefore = new Date(
-    Date.now() - REENRICH_AFTER_DAYS * 86_400_000,
+    Date.now() - LOOKUP_RETRY_DAYS * 86_400_000,
   ).toISOString()
   const { data: rows, error } = await supabase
     .from('want_items')
@@ -667,40 +888,56 @@ async function enrichWantArtwork(
       (!w.artwork_url && w.artwork_checked_at < retryBefore),
   )
 
+  const save = async (releaseId: number, fields: SharedArtwork) => {
+    const { error: upErr } = await supabase
+      .from('want_items')
+      .update(fields)
+      .eq('user_id', user.id)
+      .eq('release_id', releaseId)
+    if (upErr) throw upErr
+  }
+
   let processed = 0
   for (const w of todo) {
     if (Date.now() > deadline) break
+    processed++
+    const shared = await sharedWantArtwork(w.release_id, user.id, retryBefore)
+    if (shared) {
+      await save(w.release_id, shared)
+      continue
+    }
+
     const searchArtist = cleanArtistName(w.artists[0]?.name ?? '')
     const editionText = (w.formats ?? [])
       .map((f) => [f.text, ...(f.descriptions ?? [])].join(' '))
       .join(' ')
     const isEdition = editionTokens(`${w.title} ${editionText}`).length > 0
-    let found: Awaited<ReturnType<typeof findArtwork>>
+    let found: ArtworkResult
     try {
-      found = searchArtist
-        ? await findArtwork(searchArtist, w.title, editionText, {
-            masterId: w.master_id,
-            releaseId: w.release_id,
-          })
-        : { album: null, edition: null }
+      found = await lookUpArtwork({
+        artist: searchArtist,
+        title: w.title,
+        editionText,
+        isEdition,
+        masterId: w.master_id,
+        releaseId: w.release_id,
+      })
     } catch {
       // Sources down: stop here and try again on the next run.
+      processed--
       break
     }
     // Same rule as records: an edition only takes its own edition's cover,
     // otherwise it keeps the Discogs image.
     const chosen = isEdition ? found.edition : found.album
-    const { error: upErr } = await supabase
-      .from('want_items')
-      .update({
-        artwork_url: chosen?.url ?? null,
-        artwork_thumb: chosen?.thumb ?? null,
-        artwork_checked_at: new Date().toISOString(),
-      })
-      .eq('user_id', user.id)
-      .eq('release_id', w.release_id)
-    if (upErr) throw upErr
-    processed++
+    // A needed source failed and nothing was found: not a real miss, so
+    // leave it unchecked for the next run.
+    if (!chosen && !found.complete) continue
+    await save(w.release_id, {
+      artwork_url: chosen?.url ?? null,
+      artwork_thumb: chosen?.thumb ?? null,
+      artwork_checked_at: new Date().toISOString(),
+    })
   }
   return { processed, remaining: todo.length - processed }
 }
@@ -727,6 +964,8 @@ async function enrichArtists(artists: Array<{ id: number; name: string }>) {
     try {
       found = await findSpotifyArtist(name)
     } catch (e) {
+      // Rate limited: the rest wait for the next run.
+      if (e instanceof SpotifyPausedError) return
       console.warn('[spotify] skipped', name, (e as Error).message)
       continue
     }

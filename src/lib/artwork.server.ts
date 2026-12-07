@@ -1,6 +1,6 @@
 import { editionTokens } from '#/lib/editions'
 import { recordFactsFor } from '#/lib/record-facts.server'
-import { spotifyAppToken } from '#/lib/spotify.server'
+import { SpotifyPausedError, spotifyGet } from '#/lib/spotify.server'
 import { trackSeconds } from '#/lib/track-follower'
 
 // Clean album artwork. A Discogs release's primary image is often a photo of
@@ -31,6 +31,12 @@ export type ArtworkResult = {
   album: Artwork | null
   /** A cover for this specific edition, when the release is one and a match exists. */
   edition: Artwork | null
+  /**
+   * False when a source that was still needed failed (Spotify rate limited,
+   * say): a missing cover then means "not known yet", not "none", and
+   * shouldn't be cached as checked.
+   */
+  complete: boolean
 }
 
 /** Loose-but-safe comparison key: case, accents, punctuation and edition noise removed. */
@@ -67,12 +73,10 @@ const searchTitle = (t: string) => t.replace(/\s*[([].*?[)\]]\s*/g, ' ').trim()
 async function spotifySearch(
   query: string,
 ): Promise<Array<Artwork & { artists: string[] }>> {
-  const token = await spotifyAppToken()
-  if (!token) return []
-  const res = await fetch(
+  const res = await spotifyGet(
     `https://api.spotify.com/v1/search?type=album&limit=10&q=${encodeURIComponent(query)}`,
-    { headers: { Authorization: `Bearer ${token}` } },
   )
+  if (!res) return []
   if (!res.ok) throw new Error(`Spotify album search failed (${res.status})`)
   const data = (await res.json()) as {
     albums?: {
@@ -227,7 +231,9 @@ function editionPhrase(tokens: string[]): string {
  * `editionText` is everything else that might name the edition (format text
  * and descriptions). With `ids`, the regular cover comes from the Cover Art
  * Archive when it has one; it has no tracklist, so callers needing track
- * lengths search again without `ids`. Throws only if every streaming source
+ * lengths search again without `ids`. `knownAlbum` is the regular cover when
+ * it's already known (from another pressing of the album), so only an
+ * edition's own cover is searched for. Throws only if every streaming source
  * errored, so a transient outage doesn't get cached as "no artwork".
  */
 export async function findArtwork(
@@ -235,6 +241,7 @@ export async function findArtwork(
   title: string,
   editionText = '',
   ids?: ArtworkIds,
+  knownAlbum?: Artwork | null,
 ): Promise<ArtworkResult> {
   const wanted = editionTokens(`${title} ${editionText}`)
   const base = matchKey(title)
@@ -247,7 +254,7 @@ export async function findArtwork(
 
   // Only ever the regular cover: an edition's own artwork isn't told apart
   // there, so editions still look for a streaming match below.
-  const caa = ids ? await caaCover(ids, title) : null
+  const caa = knownAlbum ?? (ids ? await caaCover(ids, title) : null)
   let album: Hit | undefined = caa ? { ...caa, artists: [artist] } : undefined
   let edition: Hit | undefined
   let failures = 0
@@ -271,7 +278,8 @@ export async function findArtwork(
       }
     } catch (e) {
       failures++
-      console.warn('[artwork]', (e as Error).message, artist, title)
+      if (!(e instanceof SpotifyPausedError))
+        console.warn('[artwork]', (e as Error).message, artist, title)
     }
   }
   if (failures === sources.length)
@@ -279,6 +287,7 @@ export async function findArtwork(
   return {
     album: album ? strip(album) : null,
     edition: edition ? strip(edition) : null,
+    complete: failures === 0 || (!!album && (!wanted.length || !!edition)),
   }
 }
 
@@ -290,23 +299,45 @@ type StreamingArtwork = Artwork & { source: Exclude<Artwork['source'], 'caa'> }
 const streamingOnly = (art: Artwork | null): StreamingArtwork | null =>
   art && art.source !== 'caa' ? (art as StreamingArtwork) : null
 
+/** Tracklists fetched lately, by source and album id: an album's don't change. */
+const tracksMemo = new Map<string, Promise<StreamedTrack[] | null>>()
+const TRACKS_MEMO_MAX = 200
+
 /**
  * A streaming album's tracks, in album order, with lengths in seconds. Null
  * for a Cover Art Archive cover, which has no tracklist: its id is a
- * MusicBrainz one that no track endpoint knows.
+ * MusicBrainz one that no track endpoint knows. Remembered for the life of
+ * the server instance, so the runtime and the per-track lengths of one
+ * record share a request. Throws SpotifyPausedError while Spotify is
+ * rate limited.
  */
-export async function albumTracks(
+export function albumTracks(
+  art: Pick<Artwork, 'id' | 'source'>,
+): Promise<StreamedTrack[] | null> {
+  const key = `${art.source}:${art.id}`
+  let tracks = tracksMemo.get(key)
+  if (!tracks) {
+    if (tracksMemo.size >= TRACKS_MEMO_MAX)
+      tracksMemo.delete(tracksMemo.keys().next().value!)
+    tracks = fetchAlbumTracks(art)
+    tracksMemo.set(key, tracks)
+    // A failure isn't an answer: ask again next time.
+    tracks.catch(() => tracksMemo.delete(key))
+  }
+  return tracks
+}
+
+async function fetchAlbumTracks(
   art: Pick<Artwork, 'id' | 'source'>,
 ): Promise<StreamedTrack[] | null> {
   if (art.source === 'caa') return null
   if (art.source === 'spotify') {
-    const token = await spotifyAppToken()
-    if (!token) return []
-    const res = await fetch(
+    const res = await spotifyGet(
       `https://api.spotify.com/v1/albums/${encodeURIComponent(art.id)}/tracks?limit=50`,
-      { headers: { Authorization: `Bearer ${token}` } },
     )
-    if (!res.ok) return []
+    if (!res) return []
+    // Thrown, not an empty list, so a passing error isn't remembered.
+    if (!res.ok) throw new Error(`Spotify album tracks failed (${res.status})`)
     const data = (await res.json()) as {
       items?: Array<{ name?: string; duration_ms?: number }>
     }
@@ -318,7 +349,7 @@ export async function albumTracks(
   const res = await fetch(
     `https://itunes.apple.com/lookup?id=${encodeURIComponent(art.id)}&entity=song`,
   )
-  if (!res.ok) return []
+  if (!res.ok) throw new Error(`iTunes album lookup failed (${res.status})`)
   const data = (await res.json()) as {
     results?: Array<{
       wrapperType: string
@@ -424,22 +455,20 @@ export function songKey(title: string): string {
 
 /**
  * One song's length, found by title and artist on Spotify: for tracks the
- * album lookup couldn't place (a split EP, a vinyl-only bonus track). Null
- * when there's no clear match.
+ * album lookup and Apple couldn't place (a split EP, a vinyl-only bonus
+ * track). Null when there's no clear match. Throws SpotifyPausedError while
+ * Spotify is rate limited.
  */
 export async function spotifyTrackSeconds(
   artist: string,
   title: string,
 ): Promise<number | null> {
-  const token = await spotifyAppToken()
-  if (!token) return null
-  const res = await fetch(
+  const res = await spotifyGet(
     `https://api.spotify.com/v1/search?type=track&limit=10&q=${encodeURIComponent(
       `track:${searchTitle(title.replace(/\s+(feat\.?|ft\.?|featuring)\s.*$/i, ''))} artist:${artist}`,
     )}`,
-    { headers: { Authorization: `Bearer ${token}` } },
   )
-  if (!res.ok) return null
+  if (!res?.ok) return null
   const data = (await res.json()) as {
     tracks?: {
       items?: Array<{
@@ -458,17 +487,59 @@ export async function spotifyTrackSeconds(
   return hit ? Math.round(hit.duration_ms / 1000) : null
 }
 
-/** Songs looked up one by one at most: a long box set shouldn't fire dozens of searches. */
-const MAX_SONG_SEARCHES = 24
+/** An artist's songs on Apple, with lengths: up to 200, in one request. */
+export async function itunesArtistSongs(
+  artist: string,
+): Promise<Array<StreamedTrack & { artist: string }>> {
+  const res = await fetch(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(artist)}&entity=song&attribute=artistTerm&limit=200`,
+  )
+  if (!res.ok) throw new Error(`iTunes song search failed (${res.status})`)
+  const data = (await res.json()) as {
+    results?: Array<{
+      wrapperType?: string
+      artistName?: string
+      trackName?: string
+      trackTimeMillis?: number
+    }>
+  }
+  return (data.results ?? [])
+    .filter((r) => r.wrapperType === 'track' && r.trackName)
+    .map((r) => ({
+      artist: r.artistName ?? '',
+      name: r.trackName ?? '',
+      sec: Math.round((r.trackTimeMillis ?? 0) / 1000),
+    }))
+}
+
+/** Artists whose songs are fetched from Apple for one record (a split has several). */
+const MAX_ITUNES_ARTISTS = 4
+/**
+ * Songs looked up one by one on Spotify at most, after the album and Apple:
+ * Spotify's quota is the tightest, and what's left by then is usually not
+ * on streaming at all.
+ */
+const MAX_SPOTIFY_SONG_SEARCHES = 8
+
+export type StreamingSource = 'spotify' | 'itunes'
+
+export type TrackLengths = {
+  source: StreamingSource
+  lengths: Array<{ position: string; sec: number; source: StreamingSource }>
+  /** The streaming album they came from; null when found song by song. */
+  album: string | null
+}
 
 /**
  * Lengths for the vinyl tracks Discogs has no time for, matched by song
- * title: from the streaming `album` first, then a Spotify search per song for
- * the rest. Titles, not positions, because vinyl and streaming tracklists
- * differ (a side-C bonus track, a single left off, a different order). Null
- * when nothing was found.
+ * title: from the streaming `album` first, then the artist's songs on Apple
+ * (one request per artist), then a Spotify search per song for the few
+ * still missing. Titles, not positions, because vinyl and streaming
+ * tracklists differ (a side-C bonus track, a single left off, a different
+ * order). `found` is null when nothing was; `complete` is false when a
+ * source failed or Spotify was rate limited, so the miss can be retried.
  */
-export async function missingTrackLengths(
+export async function findMissingTrackLengths(
   artist: string,
   album: Artwork | null,
   vinylTracks: Array<{
@@ -478,20 +549,20 @@ export async function missingTrackLengths(
     /** The track's own artist, on splits and compilations. */
     artist?: string
   }>,
-): Promise<{
-  source: 'spotify' | 'itunes'
-  lengths: Array<{ position: string; sec: number }>
-  /** The streaming album they came from; null when found song by song. */
-  album: string | null
-} | null> {
+): Promise<{ found: TrackLengths | null; complete: boolean }> {
   const missing = vinylTracks.filter((t) => trackSeconds(t.duration) === 0)
-  if (!missing.length) return null
+  if (!missing.length) return { found: null, complete: true }
+  let complete = true
   // A Cover Art Archive cover has no tracks; the songs are searched one by one.
   const streamingAlbum = streamingOnly(album)
-  const streamed = streamingAlbum
-    ? ((await albumTracks(streamingAlbum)) ?? [])
-    : []
-  const lengths: Array<{ position: string; sec: number }> = []
+  let streamed: StreamedTrack[] = []
+  if (streamingAlbum)
+    try {
+      streamed = (await albumTracks(streamingAlbum)) ?? []
+    } catch {
+      complete = false
+    }
+  const lengths: TrackLengths['lengths'] = []
   const used = new Set<number>()
   for (const t of missing) {
     const key = songKey(t.title)
@@ -500,36 +571,139 @@ export async function missingTrackLengths(
     )
     if (i < 0) continue
     used.add(i)
-    lengths.push({ position: t.position, sec: streamed[i].sec })
+    lengths.push({
+      position: t.position,
+      sec: streamed[i].sec,
+      source: streamingAlbum!.source,
+    })
   }
   // Same album, titles written another way (another script, another
   // language): fall back to album order when no title matched at all.
-  if (!lengths.length && streamed.length >= vinylTracks.length)
+  if (
+    !lengths.length &&
+    streamingAlbum &&
+    streamed.length >= vinylTracks.length
+  )
     vinylTracks.forEach((t, i) => {
       if (trackSeconds(t.duration) === 0 && streamed[i].sec > 0)
-        lengths.push({ position: t.position, sec: streamed[i].sec })
+        lengths.push({
+          position: t.position,
+          sec: streamed[i].sec,
+          source: streamingAlbum.source,
+        })
     })
   const fromAlbum = lengths.length
 
   const placed = new Set(lengths.map((l) => l.position))
-  const rest = missing
-    .filter((t) => !placed.has(t.position))
-    .slice(0, MAX_SONG_SEARCHES)
-  const searched = await Promise.all(
-    rest.map((t) =>
-      spotifyTrackSeconds(t.artist || artist, t.title).catch(() => null),
-    ),
-  )
-  rest.forEach((t, i) => {
-    const sec = searched[i]
-    if (sec) lengths.push({ position: t.position, sec })
-  })
+  const unplaced = () => missing.filter((t) => !placed.has(t.position))
+  const place = (position: string, sec: number, source: StreamingSource) => {
+    placed.add(position)
+    lengths.push({ position, sec, source })
+  }
 
-  if (!lengths.length) return null
+  // Apple next: one search brings back the artist's songs to match against.
+  const byArtist = new Map<string, typeof missing>()
+  for (const t of unplaced()) {
+    const a = t.artist || artist
+    byArtist.set(a, [...(byArtist.get(a) ?? []), t])
+  }
+  for (const [a, tracks] of [...byArtist].slice(0, MAX_ITUNES_ARTISTS)) {
+    let songs: Awaited<ReturnType<typeof itunesArtistSongs>>
+    try {
+      songs = await itunesArtistSongs(a)
+    } catch {
+      complete = false
+      continue
+    }
+    for (const t of tracks) {
+      const want = songKey(t.title)
+      const hit = songs.find(
+        (s) => s.sec > 0 && songKey(s.name) === want && sameArtist(a, s.artist),
+      )
+      if (hit) place(t.position, hit.sec, 'itunes')
+    }
+  }
+
+  // Spotify last, one song at a time, stopping if it starts rate limiting.
+  for (const t of unplaced().slice(0, MAX_SPOTIFY_SONG_SEARCHES)) {
+    try {
+      const sec = await spotifyTrackSeconds(t.artist || artist, t.title)
+      if (sec) place(t.position, sec, 'spotify')
+    } catch (e) {
+      complete = false
+      if (e instanceof SpotifyPausedError) break
+    }
+  }
+
+  if (!lengths.length) return { found: null, complete }
+  const counts = { spotify: 0, itunes: 0 }
+  for (const l of lengths) counts[l.source]++
   return {
-    source: fromAlbum && streamingAlbum ? streamingAlbum.source : 'spotify',
+    found: {
+      source:
+        fromAlbum && streamingAlbum
+          ? streamingAlbum.source
+          : counts.itunes > counts.spotify
+            ? 'itunes'
+            : 'spotify',
+      lengths,
+      album: fromAlbum && streamingAlbum ? streamingAlbum.name : null,
+    },
+    complete,
+  }
+}
+
+/** findMissingTrackLengths' lengths alone, null when none were found. */
+export async function missingTrackLengths(
+  ...args: Parameters<typeof findMissingTrackLengths>
+): Promise<TrackLengths | null> {
+  return (await findMissingTrackLengths(...args)).found
+}
+
+/**
+ * A cover or a set of streaming track lengths, once found, is kept: the
+ * monthly refresh is for prices and counts, which change. A miss is looked
+ * up again after this long, in case the album has reached a service since.
+ */
+export const LOOKUP_RETRY_DAYS = 90
+
+/** A track as the releases table stores it. */
+export type StoredTrack = {
+  position?: string
+  title?: string
+  duration?: string
+  /** Set when the length came from a streaming service, not Discogs. */
+  source?: StreamingSource
+  bonus?: true
+}
+
+/**
+ * Lengths a previous lookup found for the tracks Discogs still has no time
+ * for, matched by position and title, so the refresh needn't search again.
+ */
+export function storedTrackLengths(
+  stored: StoredTrack[] | null,
+  tracks: Array<{ position: string; title: string; duration?: string }>,
+): TrackLengths | null {
+  const byTrack = new Map(
+    (stored ?? [])
+      .filter((t) => t.source && t.duration)
+      .map((t) => [`${t.position}\u0000${t.title}`, t] as const),
+  )
+  const lengths: TrackLengths['lengths'] = []
+  for (const t of tracks) {
+    if (trackSeconds(t.duration)) continue
+    const s = byTrack.get(`${t.position}\u0000${t.title}`)
+    const sec = trackSeconds(s?.duration ?? '')
+    if (s?.source && sec)
+      lengths.push({ position: t.position, sec, source: s.source })
+  }
+  if (!lengths.length) return null
+  const itunes = lengths.filter((l) => l.source === 'itunes').length
+  return {
+    source: itunes * 2 > lengths.length ? 'itunes' : 'spotify',
     lengths,
-    album: fromAlbum && streamingAlbum ? streamingAlbum.name : null,
+    album: null,
   }
 }
 

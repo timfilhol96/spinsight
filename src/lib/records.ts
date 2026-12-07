@@ -19,6 +19,13 @@ import { trackSeconds } from '#/lib/track-follower'
  */
 export const DETAILS_VERSION = 9
 
+/**
+ * The last version that changed how covers are found. A release enriched
+ * before it has its cover looked up again; after it, the monthly refresh
+ * keeps the cover it has (see the sync's artworkDue).
+ */
+export const ARTWORK_VERSION = 9
+
 /** The version that started marking bonus tracks. */
 const BONUS_VERSION = 7
 

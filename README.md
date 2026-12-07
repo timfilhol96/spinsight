@@ -45,7 +45,16 @@ TanStack Query · Supabase (Postgres) · Vercel.
   Mode quota is the tightest, with the Discogs image as the last resort,
   since Discogs' primary image is sometimes a photo of the disc.
   Special editions (anniversary, deluxe…, see `src/lib/editions.ts`) only take
-  a streaming cover of the same edition, else their own Discogs image. The
+  a streaming cover of the same edition, else their own Discogs image.
+  Only URLs are stored (images load straight from those services), and each
+  is looked up once and shared: by every owner of a pressing (`releases`),
+  by other pressings of the album, and by wantlists. A cover once found is
+  kept through the monthly refresh; a miss is retried after 90 days. Track
+  lengths Discogs lacks come from the streaming album, then Apple (one search
+  per artist), then a few Spotify song searches, and are kept the same way
+  (`releases.lengths_checked_at`, migration 018). When Spotify answers 429,
+  every server instance leaves it alone until its Retry-After
+  (`service_pauses`, migration 018) and uses the other sources. The
   owner can override any cover from the record panel, including with an image
   from a link (`src/lib/link-image.server.ts`): a shop's product page is read
   for its JSON-LD / Open Graph images, and the chosen one is re-encoded and
