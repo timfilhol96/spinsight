@@ -99,8 +99,30 @@ const COLOR_NAMES: Record<string, string> = {
   'crystal clear': '#e8eef0',
   'ultra clear': '#e8eef0',
   'glow in the dark': '#d8f5c4',
+  'arctic pearl': '#dfe8ec',
+  'candy floss': '#f4b6d2',
+  'cotton candy': '#f4b6d2',
+  'fruit punch': '#d62a4a',
+  'tiger blood': '#d8343a',
   // Evocative names that show up in real press descriptions.
   'black ice': '#3a3d44',
+  apricot: '#f4a874',
+  clementine: '#f28a2e',
+  raspberry: '#c2265a',
+  rouge: '#b3202f',
+  verde: '#3a8f4b',
+  blush: '#f2b5b0',
+  bubblegum: '#f59ac0',
+  flesh: '#e8b89a',
+  lemonade: '#f6e27a',
+  custard: '#f2dc8f',
+  coconut: '#f1ece2',
+  pearl: '#e8e4dc',
+  platinum: '#d6d6d2',
+  graphite: '#4a4a4f',
+  pyrite: '#a8945a',
+  rusted: '#a4492a',
+  midnight: '#232a45',
   seaweed: '#4b6b3a',
   algae: '#4f7a3a',
   ice: '#cfe8f0',
@@ -198,6 +220,9 @@ const PATTERN_RULES: Array<[RegExp, VinylPattern]> = [
   [/stripe|striped|\bbands?\b|\bbanded\b|\brings?\b/, 'stripe'],
 ]
 
+/** A mixed-up disc of no particular colours (random, recycled, mystery). */
+const RANDOM_MIX = ['#5b4a6b', '#3a8f4b', '#c62b2b', '#d9a441']
+
 /**
  * Named effects with no colour word in them ("Citrus Marble", "Nature's Grain
  * Splatter"). Used only when the text names no colour at all.
@@ -206,11 +231,29 @@ const NAMED_EFFECTS: Array<[RegExp, string[]]> = [
   [/citrus/, ['#f2cf2e', '#e8792b', '#a6d943']],
   [/molten|lava|fire/, ['#e8792b', '#c62b2b', '#141414']],
   [/grain|wood|nature|earth/, ['#8a6a4a', '#c8a57a', '#4b6b3a']],
-  [/recycled|eco[- ]?mix|random/, ['#5b4a6b', '#3a8f4b', '#c62b2b', '#d9a441']],
+  [/recycled|eco[- ]?mix|random/, RANDOM_MIX],
   [/ocean|sea\b|wave/, ['#2f7fa8', '#9fe2bf']],
 ]
 /** Last resort for a pattern with no colour named: the shop's own colours. */
 const DEFAULT_EFFECT = ['#b5462a', '#e6dcc6']
+
+/**
+ * Variant names that stand for a whole look, pattern included ("Mineral" is
+ * a charcoal disc with white marbling). Used only when the text names no
+ * pattern; the colours here apply only when it names no colour either.
+ */
+const NAMED_LOOKS: Array<[RegExp, VinylPattern, string[]]> = [
+  [/\bmineral\b/, 'marbled', ['#4a444d', '#655c67', '#d6d2ce']],
+  [/\bdreamsicle\b|\bcreamsicle\b/, 'swirl', ['#f28a2e', '#f3ead8']],
+]
+
+/**
+ * Says the disc is coloured without saying which colour ("Coloured",
+ * "Random Color", "Mystery Colour", "Recycled"). Not "Colour Sleeve" and the
+ * like, which are about the packaging.
+ */
+const UNNAMED_COLOR_RE =
+  /\b(?:colou?red|colou?rs?|multi-?colou?r(?:ed)?)\b(?!\s*(?:sleeve|cover|jacket|labels?|insert|print|booklet|poster|artwork))|\brandom(?:ly)?(?:\s+(?:colou?r|mix|vinyl)|$)|\bmystery\b|\bsurprise\b|\brecycled\b|\beco[- ]?mix\b/
 
 const TRANSLUCENT_RE =
   /translucent|transparent|clear|see[- ]through|crystal|trans\b|glass|coke bottle|\bice\b/
@@ -277,6 +320,32 @@ export function parseVinylLook(
     if (re.test(text)) {
       pattern = p
       break
+    }
+  }
+
+  // A variant name that stands for a whole look ("Mineral").
+  if (!pattern) {
+    const named = NAMED_LOOKS.find(([re]) => re.test(text))
+    if (named) {
+      pattern = named[1]
+      if (!colors.length) colors = [...named[2]]
+    }
+  }
+
+  // "Coloured" or "Random Color" with no colour named is still a coloured
+  // disc: a mix for random/recycled/mystery presses, else one shop colour.
+  if (
+    !colors.length &&
+    !pattern &&
+    !translucent &&
+    UNNAMED_COLOR_RE.test(text)
+  ) {
+    if (/random|mystery|surprise|multi|recycled|eco/.test(text)) {
+      pattern = 'swirl'
+      colors = [...RANDOM_MIX]
+    } else {
+      pattern = 'solid'
+      colors = [DEFAULT_EFFECT[0]]
     }
   }
 
