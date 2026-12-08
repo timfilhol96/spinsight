@@ -54,16 +54,22 @@ type CacheRow = {
 const cacheKey = (masterId: number | undefined, releaseId: number) =>
   masterId ? `master:${masterId}` : `release:${releaseId}`
 
-/** A fresh cached answer, or null (also when the database can't be reached). */
-async function readCache(key: string): Promise<RecordFacts | null> {
+/**
+ * The cached answer and whether it's still fresh, or null when there's none
+ * (also when the database can't be reached).
+ */
+async function readCache(
+  key: string,
+): Promise<{ facts: RecordFacts; fresh: boolean } | null> {
   try {
     const { data } = await db()
       .from('record_facts_cache')
       .select('*')
       .eq('discogs_key', key)
       .maybeSingle<CacheRow>()
-    if (!data || Date.now() - Date.parse(data.fetched_at) > TTL_MS) return null
-    return {
+    if (!data) return null
+    const fresh = Date.now() - Date.parse(data.fetched_at) <= TTL_MS
+    const facts: RecordFacts = {
       mbid: data.mbid,
       qid: data.wikidata_qid,
       original:
@@ -76,6 +82,7 @@ async function readCache(key: string): Promise<RecordFacts | null> {
       musicbrainzRating: data.external_praise.musicbrainzRating ?? null,
       artistMbid: data.external_praise.artistMbid ?? null,
     }
+    return { facts, fresh }
   } catch {
     return null
   }
@@ -152,8 +159,11 @@ async function resolve(
 
 /**
  * The record's IDs, articles, awards and rating from MusicBrainz and
- * Wikidata: from the database when looked up in the last two weeks.
- * Null when a source couldn't answer; never throws.
+ * Wikidata: from the database when looked up in the last two weeks. Older
+ * answers are looked up again, and kept when that fails: MusicBrainz often
+ * refuses shared server IPs for a while, and a release group's ID doesn't
+ * change. Null only when a source couldn't answer and nothing was cached;
+ * never throws.
  */
 export async function recordFactsFor(
   masterId: number | undefined,
@@ -161,12 +171,12 @@ export async function recordFactsFor(
 ): Promise<RecordFacts | null> {
   const key = cacheKey(masterId, releaseId)
   const cached = await readCache(key)
-  if (cached) return cached
+  if (cached?.fresh) return cached.facts
   try {
     const facts = await resolve(masterId, releaseId)
     await writeCache(key, facts)
     return facts
   } catch {
-    return null
+    return cached?.facts ?? null
   }
 }

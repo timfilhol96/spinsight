@@ -33,8 +33,9 @@ export type ArtworkResult = {
   edition: Artwork | null
   /**
    * False when a source that was still needed failed (Spotify rate limited,
-   * say): a missing cover then means "not known yet", not "none", and
-   * shouldn't be cached as checked.
+   * or MusicBrainz or the Cover Art Archive not answering, say): a missing
+   * cover then means "not known yet", not "none", and shouldn't be cached
+   * as checked.
    */
   complete: boolean
 }
@@ -178,21 +179,30 @@ export function jpegSize(
   return null
 }
 
+/** A Cover Art Archive lookup: the cover, or why there's none. */
+type CaaResult =
+  | { cover: Artwork; failed: false }
+  /** No usable cover there: none at all, or one that isn't square. */
+  | { cover: null; failed: false }
+  /** MusicBrainz or the archive couldn't answer: worth asking again. */
+  | { cover: null; failed: true }
+
 /**
  * The album's front cover from the Cover Art Archive, by MusicBrainz release
  * group. The MBID comes from record_facts_cache, or else from MusicBrainz
  * through its one-a-second queue (recordFactsFor caches the answer for the
- * listening room too). Null on any miss or failure, and for a cover that
- * isn't square (a CD's, often photographed in its case), so the streaming
- * services' artwork is used instead: it never throws.
+ * listening room too). No cover on a miss, and for a cover that isn't
+ * square (a CD's, often photographed in its case), so the streaming
+ * services' artwork is used instead. A failure says so, so that it isn't
+ * remembered as "no cover". Never throws.
  */
-async function caaCover(
-  ids: ArtworkIds,
-  title: string,
-): Promise<Artwork | null> {
+async function caaCover(ids: ArtworkIds, title: string): Promise<CaaResult> {
+  const none = { cover: null, failed: false } as const
+  const failed = { cover: null, failed: true } as const
   try {
     const facts = await recordFactsFor(ids.masterId ?? undefined, ids.releaseId)
-    if (!facts?.mbid) return null
+    if (!facts) return failed
+    if (!facts.mbid) return none
     const base = `https://coverartarchive.org/release-group/${encodeURIComponent(facts.mbid)}`
     // A release group with a front cover redirects to the image; without
     // one it answers 404. The small thumbnail (about 20 KB) both proves the
@@ -200,24 +210,29 @@ async function caaCover(
     const res = await fetch(`${base}/front-250`, {
       signal: AbortSignal.timeout(CAA_TIMEOUT_MS),
     })
-    if (!res.ok) return null
+    if (res.status === 404) return none
+    if (!res.ok) return failed
     const size = jpegSize(new Uint8Array(await res.arrayBuffer()))
     if (
       size &&
       Math.min(size.width, size.height) / Math.max(size.width, size.height) <
         MIN_SQUARENESS
     )
-      return null
+      return none
     return {
-      url: `${base}/front-500`,
-      thumb: `${base}/front-250`,
-      source: 'caa',
-      id: facts.mbid,
-      // The cache keeps no release-group title; this is the same album.
-      name: title,
+      cover: {
+        url: `${base}/front-500`,
+        thumb: `${base}/front-250`,
+        source: 'caa',
+        id: facts.mbid,
+        // The cache keeps no release-group title; this is the same album.
+        name: title,
+      },
+      failed: false,
     }
   } catch {
-    return null
+    // A timeout or a network error.
+    return failed
   }
 }
 
@@ -254,7 +269,8 @@ export async function findArtwork(
 
   // Only ever the regular cover: an edition's own artwork isn't told apart
   // there, so editions still look for a streaming match below.
-  const caa = knownAlbum ?? (ids ? await caaCover(ids, title) : null)
+  const caaLookup = !knownAlbum && ids ? await caaCover(ids, title) : null
+  const caa = knownAlbum ?? caaLookup?.cover ?? null
   let album: Hit | undefined = caa ? { ...caa, artists: [artist] } : undefined
   let edition: Hit | undefined
   let failures = 0
@@ -287,7 +303,9 @@ export async function findArtwork(
   return {
     album: album ? strip(album) : null,
     edition: edition ? strip(edition) : null,
-    complete: failures === 0 || (!!album && (!wanted.length || !!edition)),
+    complete:
+      (failures === 0 && !caaLookup?.failed) ||
+      (!!album && (!wanted.length || !!edition)),
   }
 }
 
