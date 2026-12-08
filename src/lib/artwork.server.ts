@@ -4,10 +4,12 @@ import { SpotifyPausedError, spotifyGet } from '#/lib/spotify.server'
 import { trackSeconds } from '#/lib/track-follower'
 
 // Clean album artwork. A Discogs release's primary image is often a photo of
-// the sleeve and disc, so we take the album's front cover from the Cover Art
-// Archive first (no key, no quota), then look the album up on Apple (iTunes
-// Search, no key needed), then Spotify, whose Development Mode quota is the
-// tightest, and only fall back to Discogs if none has a confident match.
+// the sleeve and disc, so we look the album up on Spotify first, then take
+// its front cover from the Cover Art Archive (no key, no quota), then look it
+// up on Apple (iTunes Search, no key needed), and only fall back to Discogs
+// if none has a confident match. While Spotify can't answer (rate limited),
+// another source's cover is shown but the lookup isn't finished: Spotify is
+// asked again on the next sync.
 //
 // Special editions ("10th Anniversary", "Deluxe") often have their own
 // artwork, so for those we look for a streaming match of the same edition;
@@ -32,10 +34,10 @@ export type ArtworkResult = {
   /** A cover for this specific edition, when the release is one and a match exists. */
   edition: Artwork | null
   /**
-   * False when a source that was still needed failed (Spotify rate limited,
-   * or MusicBrainz or the Cover Art Archive not answering, say): a missing
-   * cover then means "not known yet", not "none", and shouldn't be cached
-   * as checked.
+   * False when Spotify couldn't answer (rate limited, say), or when another
+   * source that was still needed failed (MusicBrainz or the Cover Art
+   * Archive not answering): the cover then means "not final yet", and
+   * shouldn't be cached as checked, so Spotify is asked again next time.
    */
   complete: boolean
 }
@@ -244,12 +246,15 @@ function editionPhrase(tokens: string[]): string {
 /**
  * Finds the album cover and, for special editions, an edition-specific one.
  * `editionText` is everything else that might name the edition (format text
- * and descriptions). With `ids`, the regular cover comes from the Cover Art
- * Archive when it has one; it has no tracklist, so callers needing track
- * lengths search again without `ids`. `knownAlbum` is the regular cover when
- * it's already known (from another pressing of the album), so only an
- * edition's own cover is searched for. Throws only if every streaming source
- * errored, so a transient outage doesn't get cached as "no artwork".
+ * and descriptions). Spotify is asked first; with `ids`, the Cover Art
+ * Archive is next for the regular cover, then Apple. A Cover Art Archive
+ * cover has no tracklist, so callers needing track lengths search again
+ * without `ids`. `knownAlbum` is the regular cover when it's already known
+ * (from another pressing of the album), so only an edition's own cover is
+ * searched for. The result is incomplete whenever Spotify couldn't answer,
+ * so it's asked again later. Throws only if every streaming source tried
+ * errored and nothing was found, so a transient outage doesn't get cached as
+ * "no artwork".
  */
 export async function findArtwork(
   artist: string,
@@ -267,18 +272,19 @@ export async function findArtwork(
     isAlbum(c) && editionTokens(c.name).some((t) => wanted.includes(t))
   const strip = ({ artists: _artists, ...art }: Hit): Artwork => art
 
-  // Only ever the regular cover: an edition's own artwork isn't told apart
-  // there, so editions still look for a streaming match below.
-  const caaLookup = !knownAlbum && ids ? await caaCover(ids, title) : null
-  const caa = knownAlbum ?? caaLookup?.cover ?? null
-  let album: Hit | undefined = caa ? { ...caa, artists: [artist] } : undefined
+  let album: Hit | undefined = knownAlbum
+    ? { ...knownAlbum, artists: [artist] }
+    : undefined
   let edition: Hit | undefined
-  let failures = 0
-  // Spotify last: its Development Mode quota is the one we'd run out of.
-  const sources = [itunesSearch, spotifySearch]
-  for (const search of sources) {
-    // Checked first too, so a Cover Art Archive hit skips streaming search.
-    if (album && (!wanted.length || edition)) break
+  const done = () => !!album && (!wanted.length || !!edition)
+
+  let streamingTried = 0
+  let streamingFailed = 0
+  /** Searches one streaming service; false if it couldn't answer. */
+  async function searchOn(
+    search: (q: string) => Promise<Hit[]>,
+  ): Promise<boolean> {
+    streamingTried++
     try {
       const queries = [`${searchTitle(title)} ${artist}`]
       // Editions are often missing from a plain search; ask for them by name too.
@@ -292,20 +298,33 @@ export async function findArtwork(
           found.find(isAlbum)
         if (wanted.length) edition ??= found.find(isEdition)
       }
+      return true
     } catch (e) {
-      failures++
+      streamingFailed++
       if (!(e instanceof SpotifyPausedError))
         console.warn('[artwork]', (e as Error).message, artist, title)
+      return false
     }
   }
-  if (failures === sources.length)
+
+  // Spotify first: the primary source.
+  const spotifyAnswered = done() || (await searchOn(spotifySearch))
+  // The Cover Art Archive, for the regular cover only: an edition's own
+  // artwork isn't told apart there, so editions still look on Apple below.
+  let caaFailed = false
+  if (!album && ids) {
+    const caa = await caaCover(ids, title)
+    if (caa.cover) album = { ...caa.cover, artists: [artist] }
+    caaFailed = caa.failed
+  }
+  const appleAnswered = done() || (await searchOn(itunesSearch))
+
+  if (!album && streamingTried && streamingFailed === streamingTried)
     throw new Error('Artwork sources unavailable')
   return {
     album: album ? strip(album) : null,
     edition: edition ? strip(edition) : null,
-    complete:
-      (failures === 0 && !caaLookup?.failed) ||
-      (!!album && (!wanted.length || !!edition)),
+    complete: spotifyAnswered && (done() || (!caaFailed && appleAnswered)),
   }
 }
 

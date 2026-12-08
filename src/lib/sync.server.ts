@@ -369,6 +369,12 @@ function parseDuration(d: string | undefined): number {
 }
 
 const REENRICH_AFTER_DAYS = 30
+/**
+ * A record whose cover lookup didn't finish (Spotify rate limited, say) is
+ * enriched again once its last try is this old: the next daily sync, not
+ * the next call of the same sync, which would spin on it.
+ */
+const UNFINISHED_ARTWORK_RETRY_HOURS = 12
 
 export type EnrichResult = { processed: number; remaining: number }
 
@@ -402,10 +408,11 @@ export function artworkSourceOf(url: string): Artwork['source'] | null {
 }
 
 /**
- * Whether a release's cover should be looked up (again): never looked up,
- * looked up before the last change to how covers are found, or nothing
- * found and the last try is over LOOKUP_RETRY_DAYS old. A cover once found
- * is kept through the monthly refresh. Pure, for checking by hand.
+ * Whether a release's cover should be looked up (again): never looked up
+ * (or the last lookup didn't finish), or nothing found and either the last
+ * try is over LOOKUP_RETRY_DAYS old or it predates the last change to how
+ * covers are found. A cover once found is kept for good, whatever changes
+ * later. Pure, for checking by hand.
  */
 export function artworkDue(
   rel: Pick<
@@ -418,11 +425,14 @@ export function artworkDue(
   isEdition: boolean,
   retryBefore: string,
 ): boolean {
-  if (!rel.artwork_checked_at || rel.details_version < ARTWORK_VERSION)
-    return true
+  if (!rel.artwork_checked_at) return true
   // An edition wants its own edition's cover; the rest, the album's.
   const have = isEdition ? rel.artwork_url : rel.album_artwork_url
-  return !have && rel.artwork_checked_at < retryBefore
+  if (have) return false
+  return (
+    rel.details_version < ARTWORK_VERSION ||
+    rel.artwork_checked_at < retryBefore
+  )
 }
 
 /**
@@ -514,6 +524,9 @@ export async function enrichBatch(
   const retryBefore = new Date(
     Date.now() - LOOKUP_RETRY_DAYS * 86_400_000,
   ).toISOString()
+  const unfinishedBefore = new Date(
+    Date.now() - UNFINISHED_ARTWORK_RETRY_HOURS * 3_600_000,
+  ).toISOString()
 
   const { data: rows, error } = await selectAll((from, to) =>
     supabase
@@ -540,7 +553,12 @@ export async function enrichBatch(
       rel.album_artwork_url,
     )
     if (isOutdated) outdated.add(rel.id)
-    if (!rel.enriched_at || rel.enriched_at < staleBefore || isOutdated)
+    if (
+      !rel.enriched_at ||
+      rel.enriched_at < staleBefore ||
+      isOutdated ||
+      (!rel.artwork_checked_at && rel.enriched_at < unfinishedBefore)
+    )
       todo.set(rel.id, rel)
   }
 
@@ -657,15 +675,17 @@ export async function enrichBatch(
               artwork_checked_at: new Date().toISOString(),
             }
           : {
-              // A source that was needed failed (Spotify rate limited): keep
-              // what was found, and leave the rest to be looked up next time.
+              // Spotify or another needed source failed (rate limited): show
+              // what was found, and leave it unchecked so it's looked up
+              // again next time.
               ...(chosen
                 ? {
                     artwork_url: chosen.url,
                     artwork_thumb: chosen.thumb,
                     artwork_source: chosen.source,
                   }
-                : { artwork_checked_at: null }),
+                : {}),
+              artwork_checked_at: null,
               ...(found.album
                 ? {
                     album_artwork_url: found.album.url,
@@ -930,9 +950,21 @@ async function enrichWantArtwork(
     // Same rule as records: an edition only takes its own edition's cover,
     // otherwise it keeps the Discogs image.
     const chosen = isEdition ? found.edition : found.album
-    // A needed source failed and nothing was found: not a real miss, so
-    // leave it unchecked for the next run.
-    if (!chosen && !found.complete) continue
+    if (!found.complete) {
+      // Spotify or another needed source couldn't answer (rate limited,
+      // say): not a real miss, and not final either. Show what was found,
+      // leave it unchecked, and stop: the rest wait for the next run.
+      if (chosen) {
+        const { error: upErr } = await supabase
+          .from('want_items')
+          .update({ artwork_url: chosen.url, artwork_thumb: chosen.thumb })
+          .eq('user_id', user.id)
+          .eq('release_id', w.release_id)
+        if (upErr) throw upErr
+      }
+      processed--
+      break
+    }
     await save(w.release_id, {
       artwork_url: chosen?.url ?? null,
       artwork_thumb: chosen?.thumb ?? null,

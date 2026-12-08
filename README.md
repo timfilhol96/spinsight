@@ -39,17 +39,21 @@ TanStack Query · Supabase (Postgres) · Vercel.
   master: other pressings reuse it), and clean artwork, in short batches,
   because Discogs allows about 60 requests a minute.
 - **Daily cron** (`vercel.json` → `/api/cron/sync`) re-syncs everyone.
-- **Artwork** (`src/lib/artwork.server.ts`): clean covers come from the Cover
-  Art Archive (by the MusicBrainz release group, from `record_facts_cache`),
-  then Apple (iTunes Search), then Spotify album search, whose Development
-  Mode quota is the tightest, with the Discogs image as the last resort,
-  since Discogs' primary image is sometimes a photo of the disc.
+- **Artwork** (`src/lib/artwork.server.ts`): clean covers come from Spotify
+  album search first, then the Cover Art Archive (by the MusicBrainz release
+  group, from `record_facts_cache`), then Apple (iTunes Search), with the
+  Discogs image as the last resort, since Discogs' primary image is
+  sometimes a photo of the disc. While Spotify can't answer (rate limited),
+  another source's cover is shown but the lookup stays unfinished and is
+  tried again on the next daily sync; so is one where MusicBrainz or the
+  Cover Art Archive didn't answer.
   Special editions (anniversary, deluxe…, see `src/lib/editions.ts`) only take
   a streaming cover of the same edition, else their own Discogs image.
   Only URLs are stored (images load straight from those services), and each
   is looked up once and shared: by every owner of a pressing (`releases`),
   by other pressings of the album, and by wantlists. A cover once found is
-  kept through the monthly refresh; a miss is retried after 90 days. Track
+  kept for good, even when the way covers are found changes; a miss is
+  retried after 90 days. Track
   lengths Discogs lacks come from the streaming album, then Apple (one search
   per artist), then a few Spotify song searches, and are kept the same way
   (`releases.lengths_checked_at`, migration 018). When Spotify answers 429,
