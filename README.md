@@ -39,14 +39,15 @@ TanStack Query · Supabase (Postgres) · Vercel.
   master: other pressings reuse it), and clean artwork, in short batches,
   because Discogs allows about 60 requests a minute.
 - **Daily cron** (`vercel.json` → `/api/cron/sync`) re-syncs everyone.
-- **Artwork** (`src/lib/artwork.server.ts`): clean covers come from Spotify
-  album search first, then the Cover Art Archive (by the MusicBrainz release
-  group, from `record_facts_cache`), then Apple (iTunes Search), with the
-  Discogs image as the last resort, since Discogs' primary image is
-  sometimes a photo of the disc. While Spotify can't answer (rate limited),
-  another source's cover is shown but the lookup stays unfinished and is
-  tried again on the next daily sync; so is one where MusicBrainz or the
-  Cover Art Archive didn't answer.
+- **Artwork** (`src/lib/artwork.server.ts`): clean covers come from the
+  Cover Art Archive first (by the MusicBrainz release group, from
+  `record_facts_cache`), then Spotify album search, whose Development Mode
+  quota is the tightest, then Apple (iTunes Search), with the Discogs image
+  as the last resort, since Discogs' primary image is sometimes a photo of
+  the disc. When Spotify was needed but couldn't answer (rate limited),
+  Apple's cover is shown but the lookup stays unfinished and is tried again
+  on the next daily sync; so is one where MusicBrainz or the Cover Art
+  Archive didn't answer.
   Special editions (anniversary, deluxe…, see `src/lib/editions.ts`) only take
   a streaming cover of the same edition, else their own Discogs image.
   Only URLs are stored (images load straight from those services), and each
