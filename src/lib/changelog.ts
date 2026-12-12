@@ -14,6 +14,14 @@ export type Release = {
 
 export const CHANGELOG: Release[] = [
   {
+    date: '2026-12-12',
+    title: 'Remove a spin logged by mistake',
+    items: [
+      'Logged the wrong record? Open the ⋯ menu next to the spin in your Listening history and choose “Remove this spin”. It no longer counts in your stats.',
+      'While it’s still on the turntable, the ⋯ button on the now-playing player has the same option. The listening room link moved into that menu too.',
+    ],
+  },
+  {
     date: '2026-12-03',
     title: 'Year in Vinyl link previews',
     items: [

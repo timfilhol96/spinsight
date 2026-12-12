@@ -1,8 +1,16 @@
 import { Link, createFileRoute } from '@tanstack/react-router'
 import { useEffect, useMemo, useState } from 'react'
+import { MoreHorizontal, Trash2 } from 'lucide-react'
 import { RecordRow } from '#/components/record-row'
 import { RecordSheet } from '#/components/record-sheet'
+import { useRemoveSpin } from '#/components/remove-spin'
 import { Button } from '#/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '#/components/ui/dropdown-menu'
 import { Skeleton } from '#/components/ui/skeleton'
 import type { CollectionRecord } from '#/lib/records'
 import * as S from '#/lib/stats'
@@ -148,6 +156,7 @@ function HistoryPage() {
                       record={spin.record}
                       onOpen={() => open(spin.record)}
                       metric={<SpinTime spin={spin} />}
+                      action={profile.isOwner && <SpinMenu spin={spin} />}
                     />
                   ))}
                 </ol>
@@ -212,6 +221,35 @@ function WeekHighlights({
         </>
       )}
     </p>
+  )
+}
+
+/** The owner's menu on a spin: remove one logged by mistake. */
+function SpinMenu({ spin }: { spin: S.HistorySpin }) {
+  const { remove, pending } = useRemoveSpin()
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          disabled={pending}
+          className="shrink-0 text-muted-foreground"
+          aria-label={`More for this spin of ${spin.record.title}`}
+        >
+          <MoreHorizontal />
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        <DropdownMenuItem
+          variant="destructive"
+          onSelect={() => void remove(spin.play.id, spin.record.title)}
+        >
+          <Trash2 />
+          Remove this spin
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
   )
 }
 
