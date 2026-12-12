@@ -1,10 +1,24 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { BookOpen, ChevronDown, Square } from 'lucide-react'
+import {
+  BookOpen,
+  ChevronDown,
+  MoreHorizontal,
+  Square,
+  Trash2,
+} from 'lucide-react'
 import { toast } from 'sonner'
+import { useRemoveSpin } from '#/components/remove-spin'
 import { VinylDisc } from '#/components/vinyl-disc'
 import { Button } from '#/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '#/components/ui/dropdown-menu'
 import { stopPlay } from '#/lib/collection.functions'
 import { nowPlayingQuery, viewerQuery } from '#/lib/queries'
 import { THEME_PRIORITY, useRecordTheme } from '#/lib/theme'
@@ -55,6 +69,8 @@ function Dock({ playing }: { playing: NowPlaying }) {
   const qc = useQueryClient()
   const [collapsed, setCollapsed] = useState(readCollapsed)
   const [stopping, setStopping] = useState(false)
+  // Logged by mistake: drop the play altogether, not just end it.
+  const { remove, pending: removing } = useRemoveSpin()
   const { now, min } = useElapsedMin(playing.startedAt)
   useRecordTheme(playing.look, THEME_PRIORITY.playing, playing.coverImage)
 
@@ -182,15 +198,35 @@ function Dock({ playing }: { playing: NowPlaying }) {
       </Link>
 
       <div className="flex shrink-0 flex-col gap-1">
-        <Button size="icon-sm" variant="ghost" asChild>
-          <Link
-            to="/listening"
-            aria-label="Open the listening room"
-            title="Listening room"
-          >
-            <BookOpen />
-          </Link>
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              disabled={removing}
+              aria-label="More for this spin"
+              title="More"
+            >
+              <MoreHorizontal />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" side="top">
+            <DropdownMenuItem asChild>
+              <Link to="/listening">
+                <BookOpen />
+                Listening room
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
+            <DropdownMenuItem
+              variant="destructive"
+              onSelect={() => void remove(playing.playId, playing.title)}
+            >
+              <Trash2 />
+              Remove this spin
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
         <Button
           size="icon-sm"
           variant="ghost"
